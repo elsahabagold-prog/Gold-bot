@@ -3,7 +3,7 @@
 """
 بوت أسعار الذهب - مصوغات الصحابة مجوهرات
 =========================================
-بينزل رسالة أسعار الذهب في قناة تليجرام @elsahabagold:
+بينزل رسالة أسعار الذهب في قنوات تليجرام (@elsahabagold و @elsahabagold2):
 
   • رسالة كل يوم الصبح الساعة 9 بتوقيت القاهرة.
   • وأي وقت تاني في النهار، لو سعر عيار 21 اتحرك 10 جنيه أو أكتر عن آخر رسالة اتنشرت.
@@ -40,7 +40,8 @@ from zoneinfo import ZoneInfo
 BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 
 # القناة اللي البوت بينشر فيها
-CHANNEL = os.environ.get("TELEGRAM_CHANNEL", "@elsahabagold")
+CHANNELS = [c.strip() for c in os.environ.get(
+    "TELEGRAM_CHANNELS", "@elsahabagold,@elsahabagold2").split(",") if c.strip()]
 
 # ساعة رسالة الصبح (بتوقيت القاهرة، نظام 24 ساعة)
 POST_HOUR = 9
@@ -66,10 +67,12 @@ CHECK_MINUTES = 5
 
 # الفرق بين عمودي "شراء من المحل" و"بيع للمحل" (بالجنيه لكل جرام)
 SPREAD_24 = 23
-SPREAD_21 = 20
+SPREAD_21 = 40
 SPREAD_18 = 17
 
 # المصنعية (بتتحسب على جرام عيار 21 لكل عمود لوحده)
+# المصنعية بتتحسب في عمود الشراء من المحل بس.
+# عمود بيع للمحل = سعر جرام عيار 21 في البيع × الوزن، من غير مصنعية.
 MAKING_POUND   = 85    # جنيه الذهب   = (عيار 21 + 85) × 8
 MAKING_HALF    = 125   # نص جنيه ذهب  = (عيار 21 + 125) × 4
 MAKING_QUARTER = 150   # ربع جنيه ذهب = (عيار 21 + 150) × 2
@@ -313,11 +316,11 @@ def build_prices(q):
         "sell21": C, "buy21": D,
         "sell18": E, "buy18": F,
         "pound_sell": (C + MAKING_POUND) * 8,
-        "pound_buy": (D + MAKING_POUND) * 8,
+        "pound_buy": D * 8,
         "half_sell": (C + MAKING_HALF) * 4,
-        "half_buy": (D + MAKING_HALF) * 4,
+        "half_buy": D * 4,
         "quarter_sell": (C + MAKING_QUARTER) * 2,
-        "quarter_buy": (D + MAKING_QUARTER) * 2,
+        "quarter_buy": D * 2,
         "bar": A + MAKING_BAR,
         "watch21": C,
     }
@@ -356,15 +359,27 @@ def save_state(state):
 
 
 def send_message(text):
+    """بينشر في كل القنوات. لو قناة واحدة فشلت، الباقي بيكمل."""
     if not BOT_TOKEN:
         raise RuntimeError("مفيش توكن للبوت. حط TELEGRAM_BOT_TOKEN في الإعدادات.")
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-    payload = {"chat_id": CHANNEL, "text": text, "disable_web_page_preview": True}
-    result = http_post_json(url, payload)
-    if not result.get("ok"):
-        raise RuntimeError("تليجرام رفض الرسالة")
-    log(f"الرسالة اتنشرت في {CHANNEL}")
-    return result
+    sent, errors = 0, []
+    for ch in CHANNELS:
+        payload = {"chat_id": ch, "text": text, "disable_web_page_preview": True}
+        try:
+            result = http_post_json(url, payload)
+            if result.get("ok"):
+                sent += 1
+                log(f"الرسالة اتنشرت في {ch}")
+            else:
+                errors.append(ch)
+                log(f"تليجرام رفض الرسالة في {ch}")
+        except Exception as e:
+            errors.append(ch)
+            log(f"مشكلة في النشر في {ch}: {e}")
+    if sent == 0:
+        raise RuntimeError("الرسالة منتشرتش في أي قناة: " + ", ".join(errors))
+    return sent
 
 
 def check_and_post(dry_run=False, force=False, now=None):
