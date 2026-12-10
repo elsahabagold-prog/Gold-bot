@@ -100,10 +100,13 @@ def log(msg):
     print(f"[{stamp}] {msg}", flush=True)
 
 
-def http_get(url, timeout=25):
+def http_get(url, timeout=25, headers=None):
     if SIMULATE_FAILURE:
         raise OSError("تجربة: المصدر واقع (simulate-failure)")
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    hdrs = {"User-Agent": USER_AGENT}
+    if headers:
+        hdrs.update(headers)
+    req = urllib.request.Request(url, headers=hdrs)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read().decode("utf-8", errors="ignore")
 
@@ -264,24 +267,42 @@ def get_local_quote(now):
             "when": when, "checked_by": checks}
 
 
+# مصادر الأونصة العالمية: بنجربهم بالترتيب. الأول gold-api، وبعده goldprice.org،
+# وبعده Swissquote. goldprice.org بيرفض أي طلب من غير هيدرز Origin/Referer،
+# و gold-api بيرجع 404 "Symbol not found" من ١٠ ديسمبر ٢٠٢٦.
+OUNCE_SOURCES = (
+    ("gold-api", "https://api.gold-api.com/price/XAU",
+     lambda d: float(d["price"]), None),
+    ("goldprice.org", "https://data-asg.goldprice.org/dbXRates/USD",
+     lambda d: float(d["items"][0]["xauPrice"]),
+     {"Accept": "application/json",
+      "Origin": "https://goldprice.org",
+      "Referer": "https://goldprice.org/"}),
+    ("swissquote", "https://forex-data-feed.swissquote.com/public-quotes/bboquotes/instrument/XAU/USD",
+     lambda d: float(d[0]["spreadProfilePrices"][0]["bid"]),
+     {"Accept": "application/json",
+      "Referer": "https://forex-data-feed.swissquote.com/"}),
+)
+
+
 def fetch_ounce_usd():
-    """سعر الأونصة العالمية بالدولار (للسطر الأخير فقط). لو مش متاح: NoQuote."""
+    """سعر الأونصة العالمية بالدولار (للسطر الأخير فقط).
+
+    لو كل المصادر واقعة: بيرجع None، والرسالة بتنزل من غير سطر الأونصة.
+    الأونصة معلومة إضافية، ومينفعش توقف رسالة الأسعار المحلية.
+    """
     last_err = None
-    for name, url, getter in (
-        ("gold-api", "https://api.gold-api.com/price/XAU",
-         lambda d: float(d["price"])),
-        ("goldprice.org", "https://data-asg.goldprice.org/dbXRates/USD",
-         lambda d: float(d["items"][0]["xauPrice"])),
-    ):
+    for name, url, getter, headers in OUNCE_SOURCES:
         try:
-            price = getter(json.loads(http_get(url)))
+            price = getter(json.loads(http_get(url, headers=headers)))
             if 500 <= price <= 20000:
                 log(f"الأونصة العالمية ({name}): {price:.0f} دولار")
                 return price
             last_err = f"{name}: رقم غير منطقي {price}"
         except Exception as e:
             last_err = f"{name}: {e}"
-    raise NoQuote(f"سعر الأونصة مش متاح ({last_err})")
+    log(f"سعر الأونصة مش متاح ({last_err})، الرسالة هتنزل من غير سطر الأونصة")
+    return None
 
 
 def build_prices(q):
@@ -315,8 +336,9 @@ def build_message(p, ounce):
         f"ربع جنيه ذهب   {p['quarter_sell']}           {p['quarter_buy']}",
         f"سبيكة جرام 24  {p['bar']}",
         "في حاله بيع المشغولات يتم خصم من ٢٪",
-        f"📉الشاشة العالمية📈الاونصة دولار  {ounce:.0f}",
     ]
+    if ounce is not None:
+        lines.append(f"📉الشاشة العالمية📈الاونصة دولار  {ounce:.0f}")
     return "\n".join(lines)
 
 
@@ -441,4 +463,5 @@ def main():
 
 
 if __name__ == "__main__":
+
     main()
