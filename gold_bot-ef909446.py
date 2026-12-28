@@ -191,13 +191,23 @@ def _check_prices(prices, source):
 
 
 SOURCES = [
-    ("goldsakr", "https://www.goldsakr.com/"),
+    ("goldsakr", "https://www.goldsakr.com/api/prices"),
     ("edahabapp", "https://edahabapp.com/"),
-    ("egy.gold", "https://egy.gold/"),
 ]
 
 
 def fetch_source(name, url, now):
+    if name == "goldsakr":
+        # goldsakr بقى بيحط سعر الجنيه في الـ API مش في صفحة الموقع
+        data = json.loads(http_get(url, headers={"Accept": "application/json"}))
+        if data.get("stale"):
+            raise NoQuote("goldsakr: السعر متأخر (stale)")
+        pr = data.get("prices") or {}
+        prices = {k: int(pr[str(k)]["sell"]) for k in (24, 21, 18)}
+        _check_prices(prices, name)
+        age = float(data.get("age_seconds") or 0)
+        when = now - datetime.timedelta(seconds=age)
+        return prices, when
     html = http_get(url)
     text = _plain_text(html)
     if name == "egy.gold":
@@ -478,5 +488,6 @@ def main():
 
 
 if __name__ == "__main__":
+
 
     main()
