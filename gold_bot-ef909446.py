@@ -6,7 +6,7 @@
 بينزل رسالة أسعار الذهب في قنوات تليجرام (@elsahabagold و @elsahabagold2):
 
   • رسالة كل يوم الصبح الساعة 9 بتوقيت القاهرة.
-  • وأي وقت تاني في النهار، لو سعر عيار 21 اتحرك 10 جنيه أو أكتر عن آخر رسالة اتنشرت.
+  • وأي وقت تاني في النهار، لو سعر عيار 21 اتحرك 5 جنيه أو أكتر عن آخر رسالة اتنشرت.
 
 قاعدة أساسية: البوت مبيحسبش ولا بيخمّن أي سعر. بياخد سعر السوق المصري
 المحلي بوقته (goldsakr أساسي، وبيتقارن بـ edahabapp و egy.gold). لو مفيش سعر
@@ -51,7 +51,7 @@ SHOP_OPEN_HOUR = 9
 SHOP_CLOSE_HOUR = 22
 
 # لو عيار 21 اتحرك بالمبلغ ده أو أكتر (بالجنيه) عن آخر رسالة اتنشرت، ينزل رسالة جديدة
-MOVE_THRESHOLD = 10
+MOVE_THRESHOLD = 5
 
 # أقل وقت بين رسالتين (بالدقايق) عشان القناة متغرقش رسايل لو السعر بيلف حوالين نفس الرقم
 MIN_GAP_MINUTES = 20
@@ -59,8 +59,25 @@ MIN_GAP_MINUTES = 20
 # أقصى عمر للسعر (بالدقايق). لو وقت آخر تحديث على المصدر أقدم من كده، البوت مبينشرش
 MAX_QUOTE_AGE_MINUTES = 30
 
+# أقصى عمر لسعر المصدر التاني (المراجعة). أطول من الأساسي، عشان لو المصدر
+# التاني بيتأخر شوية منقفلش الرسالة: بننشر بسعر goldsakr لوحده مع تنويه.
+CONFIRM_MAX_AGE_MINUTES = 60
+
+# أقصى عمر لرسالة ناقصة (نزلت في قناة وفشلت في التانية) عشان نكملها في الدورة الجاية.
+# لو عدّى الوقت ده، بنسيبها والدورة اللي بعدها بتنشر سعر جديد في القناتين.
+PENDING_MAX_AGE_MINUTES = 60
+
+# هل بيانات goldsakr نفسها موثوقة كفاية ينشر لوحده لو المصدر التاني وقع؟
+# بيحددها fetch_source من بيانات الـ API نفسها، مش من تقدير.
+GOLDSAKR_ALONE_OK = False
+
 # لو المصادر المحلية اختلفت في عيار 21 بأكتر من الرقم ده (جنيه)، البوت مبينشرش
 MAX_SOURCE_DISAGREEMENT = 30
+
+# حزام تاني: في وضع "مصدر واحد" بس، لو عيار 21 اتحرك أكتر من كده عن آخر رسالة،
+# البوت مبينشرش. حركة 40+ جنيه في 10 دقايق مش بتحصل في يوم عادي، فده بيمسك
+# مصدر بيقول إنه سليم وهو غلط.
+MAX_SINGLE_SOURCE_JUMP = 40
 
 # كل كام دقيقة يبص على السعر (ده بيشتغل في وضع --loop بس)
 CHECK_MINUTES = 5
@@ -109,9 +126,18 @@ def http_get(url, timeout=25, headers=None):
     hdrs = {"User-Agent": USER_AGENT}
     if headers:
         hdrs.update(headers)
-    req = urllib.request.Request(url, headers=hdrs)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read().decode("utf-8", errors="ignore")
+    last_err = None
+    for attempt in range(3):
+        try:
+            req = urllib.request.Request(url, headers=hdrs)
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.read().decode("utf-8", errors="ignore")
+        except Exception as e:
+            last_err = e
+            log(f"محاولة {attempt + 1} من 3 فشلت ({url}): {e}")
+            if attempt < 2:
+                time.sleep(3)
+    raise last_err
 
 
 def http_post_json(url, payload, timeout=25):
@@ -198,6 +224,8 @@ SOURCES = [
 
 def fetch_source(name, url, now):
     if name == "goldsakr":
+        global GOLDSAKR_ALONE_OK
+        GOLDSAKR_ALONE_OK = False
         # goldsakr بقى بيحط سعر الجنيه في الـ API مش في صفحة الموقع
         data = json.loads(http_get(url, headers={"Accept": "application/json"}))
         if data.get("stale"):
@@ -205,6 +233,15 @@ def fetch_source(name, url, now):
         pr = data.get("prices") or {}
         prices = {k: int(pr[str(k)]["sell"]) for k in (24, 21, 18)}
         _check_prices(prices, name)
+        # هل بيانات goldsakr نفسها موثوقة كفاية ينشر لوحده؟
+        conf = data.get("confirmed_by") or []
+        derived = list(data.get("derived") or [])
+        GOLDSAKR_ALONE_OK = (str(data.get("source") or "").strip().lower() == "edahab"
+                             and len(conf) > 0
+                             and not any(re.search(r"\b21\b", str(x)) for x in derived))
+        log(f"goldsakr: source={data.get('source')} تأكيدات={len(conf)} "
+            f"derived={derived or 'مفيش'} - ينفع لوحده؟ "
+            f"{'أيوه' if GOLDSAKR_ALONE_OK else 'لأ'}")
         age = float(data.get("age_seconds") or 0)
         when = now - datetime.timedelta(seconds=age)
         return prices, when
@@ -265,7 +302,7 @@ def get_local_quote(now):
             log(f"مراجعة {name} مش متاحة: {e}")
             continue
         other_age = (now - other_when).total_seconds() / 60
-        if other_age > MAX_QUOTE_AGE_MINUTES:
+        if other_age > CONFIRM_MAX_AGE_MINUTES:
             log(f"مراجعة {name} قديمة ({other_age:.0f} دقيقة)، متتحسبش")
             continue
         diff = abs(other[21] - prices[21])
@@ -275,9 +312,11 @@ def get_local_quote(now):
                           f"و{name}={other[21]}")
         checks.append(name)
     if not checks:
-        raise NoQuote("مفيش مصدر تاني حديث يأكد السعر")
+        if not GOLDSAKR_ALONE_OK:
+            raise NoQuote("مفيش مصدر تاني حديث يأكد السعر، وسعر goldsakr مش موثوق كفاية ينشر لوحده")
+        log("مفيش مصدر تاني حديث يأكد السعر - هننشر بسعر goldsakr لوحده مع تنويه")
     return {"p24": prices[24], "p21": prices[21], "p18": prices[18],
-            "when": when, "checked_by": checks}
+            "when": when, "checked_by": checks, "single": not checks}
 
 
 # مصادر الأونصة العالمية: بنجربهم بالترتيب. الأول gold-api، وبعده goldprice.org،
@@ -336,7 +375,7 @@ def build_prices(q):
     }
 
 
-def build_message(p, ounce):
+def build_message(p, ounce, single=False):
     """بيبني رسالة الأسعار بنفس الشكل اللي اتعتمد."""
     lines = [
         "✨سعر الذهب الان",
@@ -352,6 +391,8 @@ def build_message(p, ounce):
     ]
     if ounce is not None:
         lines.append(f"📉الشاشة العالمية📈الاونصة دولار  {ounce:.0f}")
+    if single:
+        lines.append("⚠️ السعر من مصدر واحد دلوقتي، وهنأكده في التحديث الجاي")
     return "\n".join(lines)
 
 
@@ -368,18 +409,32 @@ def save_state(state):
         json.dump(state, f, ensure_ascii=False, indent=2)
 
 
-def send_message(text):
-    """بينشر في كل القنوات. لو قناة واحدة فشلت، الباقي بيكمل."""
+def send_message(text, state=None, meta=None):
+    """بينشر في كل القنوات، وكل قناة بتتسجل لوحدها.
+
+    لو قناة فشلت: البوت بيكمل الباقي، وبيسجل القنوات اللي خدت الرسالة في
+    state["pending"] قبل ما يفشل، والتشغيل بيفشل (علشان GitHub يبعتلك إيميل
+    والدورة الجاية تعيد). الدورة اللي بعدها بتكمل القنوات الناقصة بس، فمفيش
+    قناة بتاخد نفس الرسالة مرتين.
+    """
     if not BOT_TOKEN:
         raise RuntimeError("مفيش توكن للبوت. حط TELEGRAM_BOT_TOKEN في الإعدادات.")
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-    sent, errors = 0, []
+
+    pending = (state or {}).get("pending") or {}
+    already = set(pending.get("sent") or []) if pending.get("text") == text else set()
+
+    sent, errors = set(), []
     for ch in CHANNELS:
+        if ch in already:
+            sent.add(ch)
+            log(f"{ch}: خد الرسالة دي قبل كده، مش هتتبعت تاني")
+            continue
         payload = {"chat_id": ch, "text": text, "disable_web_page_preview": True}
         try:
             result = http_post_json(url, payload)
             if result.get("ok"):
-                sent += 1
+                sent.add(ch)
                 log(f"الرسالة اتنشرت في {ch}")
             else:
                 errors.append(ch)
@@ -387,9 +442,59 @@ def send_message(text):
         except Exception as e:
             errors.append(ch)
             log(f"مشكلة في النشر في {ch}: {e}")
-    if sent == 0:
-        raise RuntimeError("الرسالة منتشرتش في أي قناة: " + ", ".join(errors))
-    return sent
+
+    if errors:
+        if state is not None:
+            # بنسجل اللي نجح فوراً، قبل ما التشغيل يفشل
+            record = {"text": text, "sent": sorted(sent)}
+            record.update(meta or {})
+            state["pending"] = record
+            save_state(state)
+        done = f" (نزلت في {', '.join(sorted(sent))})" if sent else ""
+        raise RuntimeError("الرسالة منتشرتش في " + ", ".join(errors) + done)
+
+    if state is not None:
+        state.pop("pending", None)
+    return len(sent)
+
+
+def retry_pending(state, now):
+    """بيكمل رسالة ناقصة من دورة فاتت (نزلت في قناة وفشلت في التانية).
+
+    بيرجع True لو كمّلها، و False لو مفيش حاجة ناقصة (أو الناقصة بقت قديمة).
+    """
+    pending = state.get("pending") or {}
+    if not pending.get("text"):
+        return False
+    missing = [ch for ch in CHANNELS if ch not in set(pending.get("sent") or [])]
+    if not missing:
+        state.pop("pending", None)
+        save_state(state)
+        return False
+    posted_at = pending.get("posted_at")
+    age_min = 0.0
+    if posted_at:
+        try:
+            age_min = (now - datetime.datetime.fromisoformat(posted_at)).total_seconds() / 60
+        except Exception:
+            age_min = 0.0
+    if age_min > PENDING_MAX_AGE_MINUTES:
+        log(f"في رسالة ناقصة في {', '.join(missing)} من {age_min:.0f} دقيقة، بقت قديمة. "
+            f"هنشيلها، والدورة الجاية هتنشر سعر جديد في القناتين.")
+        state.pop("pending", None)
+        save_state(state)
+        return False
+    log(f"بنكمل رسالة ناقصة من {age_min:.0f} دقيقة: ناقصة في {', '.join(missing)}")
+    send_message(pending["text"], state, meta={k: pending[k] for k in
+                                                ("price21", "posted_at", "posted_date")
+                                                if k in pending})
+    # كملت في كل القنوات: الحالة بتتحدث كأن الرسالة نزلت في الدورة اللي فاتت
+    if pending.get("price21") is not None:
+        state["last_price21"] = pending["price21"]
+    state["last_posted_at"] = posted_at or now.isoformat()
+    state["last_posted_date"] = pending.get("posted_date") or now.strftime("%Y-%m-%d")
+    save_state(state)
+    return True
 
 
 def check_and_post(dry_run=False, force=False, now=None):
@@ -400,6 +505,17 @@ def check_and_post(dry_run=False, force=False, now=None):
     if now is None:
         now = datetime.datetime.now(ZoneInfo(TIMEZONE))
     state = load_state()
+
+    # لو رسالة فاتت نزلت في قناة وفشلت في التانية، بنكملها الأول قبل أي رسالة جديدة.
+    # (إلا في --force: الأمر المباشر بينشر سعر جديد في القناتين، فالرسالة الناقصة بتتشال)
+    if not dry_run:
+        if force:
+            if state.pop("pending", None) is not None:
+                log("في رسالة ناقصة من دورة فاتت، بس ده أمر مباشر: "
+                    "هنسيبها وهننشر سعر جديد في القناتين.")
+                save_state(state)
+        elif retry_pending(state, now):
+            return True
 
     in_shop_hours = SHOP_OPEN_HOUR <= now.hour < SHOP_CLOSE_HOUR
     if not force and not in_shop_hours:
@@ -436,17 +552,29 @@ def check_and_post(dry_run=False, force=False, now=None):
         log("مفيش داعي لرسالة جديدة دلوقتي.")
         return False
 
-    message = build_message(p, ounce)
+    if q.get("single") and state.get("last_price21") is not None:
+        jump = abs(price21 - state["last_price21"])
+        if jump > MAX_SINGLE_SOURCE_JUMP:
+            raise NoQuote(f"مصدر واحد بس، وعيار 21 اتحرك {jump} جنيه عن آخر رسالة "
+                          f"({state['last_price21']} -> {price21}) وأكتر من "
+                          f"{MAX_SINGLE_SOURCE_JUMP}. مفيش نشر.")
+
+    message = build_message(p, ounce, q.get("single", False))
     print("-" * 40, flush=True)
     print(message, flush=True)
     print("-" * 40, flush=True)
-    log(f"سبب النشر: {reason} | المصدر: goldsakr (مراجعة: {', '.join(q['checked_by'])})")
+    checked = ", ".join(q["checked_by"]) or "مفيش (مصدر واحد)"
+    log(f"سبب النشر: {reason} | المصدر: goldsakr (مراجعة: {checked})")
 
     if dry_run:
         log("تجربة فقط (--dry): مفيش نشر ومفيش حفظ للحالة.")
         return True
 
-    send_message(message)
+    send_message(message, state, meta={
+        "price21": price21,
+        "posted_at": now.isoformat(),
+        "posted_date": now.strftime("%Y-%m-%d"),
+    })
     state.update({
         "last_price21": price21,
         "last_posted_at": now.isoformat(),
@@ -488,6 +616,7 @@ def main():
 
 
 if __name__ == "__main__":
+
 
 
     main()
